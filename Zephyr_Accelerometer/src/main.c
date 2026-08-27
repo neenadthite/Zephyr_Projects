@@ -8,15 +8,33 @@ LOG_MODULE_REGISTER(motion, LOG_LEVEL_INF);
 
 #define SAMPLE_INTERVAL_MS 200
 
-/* Tilt detection threshold */
+/* Tilt detection threshold = 5 m/s^2 */
 #define TILT_THRESHOLD_UMS2 5000000LL
+
+/* 
+ * LED mapping from stm32f411e_disco.dts:
+ *
+ * led0 -> orange
+ * led1 -> green
+ * led2 -> red
+ * led3 -> blue
+ */
 
 /* Create structure object of the accelerometer, led gpios node*/
 static const struct device *accel =
     DEVICE_DT_GET(DT_ALIAS(accel0));
 
-static const struct gpio_dt_spec led =
+static const struct gpio_dt_spec led_orange =
     GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+
+static const struct gpio_dt_spec led_green =
+    GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
+
+static const struct gpio_dt_spec led_red =
+    GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
+
+static const struct gpio_dt_spec led_blue =
+    GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios);
 
 /*
  * Convert Zephyr sensor_value to micro m/s^2.
@@ -32,19 +50,52 @@ static int64_t sensor_value_to_ums2(const struct sensor_value *value)
 }
 
 /*
- * Print sensor value correctly, including negative values.
+ * Turn all LEDs OFF.
  */
-static void print_sensor_value(const char *name,
-                               const struct sensor_value *value)
+static void leds_off(void)
 {
-    int64_t value_ums2 = sensor_value_to_ums2(value);
-    int64_t abs_value = value_ums2 < 0 ? -value_ums2 : value_ums2;
+    gpio_pin_set_dt(&led_orange, 0);
+    gpio_pin_set_dt(&led_green, 0);
+    gpio_pin_set_dt(&led_red, 0);
+    gpio_pin_set_dt(&led_blue, 0);
+}
 
-    LOG_INF("%s: %s%lld.%06lld m/s2",
-            name,
-            value_ums2 < 0 ? "-" : "",
-            abs_value / 1000000LL,
-            abs_value % 1000000LL);
+/*
+ * Turn on exactly one LED.
+ */
+static void show_direction(int direction)
+{
+    leds_off();
+    switch (direction) {
+    case 1:
+        /* LEFT */
+        gpio_pin_set_dt(&led_orange, 1);
+        LOG_INF("TILT: LEFT -> ORANGE");
+        break;
+
+    case 2:
+        /* RIGHT */
+        gpio_pin_set_dt(&led_green, 1);
+        LOG_INF("TILT: RIGHT -> GREEN");
+        break;
+
+    case 3:
+        /* FORWARD */
+        gpio_pin_set_dt(&led_red, 1);
+        LOG_INF("TILT: FORWARD -> RED");
+        break;
+
+    case 4:
+        /* BACKWARD */
+        gpio_pin_set_dt(&led_blue, 1);
+        LOG_INF("TILT: BACKWARD -> BLUE");
+        break;
+
+    default:
+        /* LEVEL */
+        LOG_INF("LEVEL -> ALL OFF");
+        break;
+    }
 }
 
 int main(void)
@@ -58,23 +109,35 @@ int main(void)
         return 0;
     }
 
-    if (!gpio_is_ready_dt(&led)) {
-        LOG_ERR("LED GPIO is not ready");
+    /*
+     * Check LEDs.
+     */
+    if (!gpio_is_ready_dt(&led_orange) ||
+        !gpio_is_ready_dt(&led_green) ||
+        !gpio_is_ready_dt(&led_red) ||
+        !gpio_is_ready_dt(&led_blue)) {
+
+        LOG_ERR("One or more LED GPIOs are not ready");
         return 0;
     }
 
-    int ret = gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+    /*
+     * Configure all LEDs as outputs.
+     */
+    gpio_pin_configure_dt(&led_orange, GPIO_OUTPUT_INACTIVE);
+    gpio_pin_configure_dt(&led_green, GPIO_OUTPUT_INACTIVE);
+    gpio_pin_configure_dt(&led_red, GPIO_OUTPUT_INACTIVE);
+    gpio_pin_configure_dt(&led_blue, GPIO_OUTPUT_INACTIVE);
 
-    if (ret < 0) {
-        LOG_ERR("Failed to configure LED: %d", ret);
-        return 0;
-    }
+    leds_off();
 
-    LOG_INF("Motion controlled LED started");
-
+    LOG_INF("4-direction motion LED controller started");
     while (1) {
 
-        ret = sensor_sample_fetch(accel);
+        /*
+         * Fetch latest accelerometer sample.
+         */
+        int ret = sensor_sample_fetch(accel);
 
         if (ret < 0) {
             LOG_ERR("Failed to fetch accelerometer sample: %d", ret);
@@ -82,25 +145,29 @@ int main(void)
             continue;
         }
 
-        ret = sensor_channel_get(accel,
-                                 SENSOR_CHAN_ACCEL_X,
-                                 &x);
+        /*
+         * Read X axis.
+         */
+        ret = sensor_channel_get(accel, SENSOR_CHAN_ACCEL_X, &x);
+
         if (ret < 0) {
             LOG_ERR("Failed to read X acceleration");
             continue;
         }
 
-        ret = sensor_channel_get(accel,
-                                 SENSOR_CHAN_ACCEL_Y,
-                                 &y);
+        /*
+         * Read Y axis.
+         */
+        ret = sensor_channel_get(accel, SENSOR_CHAN_ACCEL_Y, &y);
         if (ret < 0) {
             LOG_ERR("Failed to read Y acceleration");
             continue;
         }
 
-        ret = sensor_channel_get(accel,
-                                 SENSOR_CHAN_ACCEL_Z,
-                                 &z);
+        /*
+         * Read Z axis.
+         */
+        ret = sensor_channel_get(accel, SENSOR_CHAN_ACCEL_Z, &z);
         if (ret < 0) {
             LOG_ERR("Failed to read Z acceleration");
             continue;
@@ -110,40 +177,21 @@ int main(void)
         int64_t y_ums2 = sensor_value_to_ums2(&y);
 
         /*
-         * Detect tilt.
+         * Detect direction.
          *
-         * X-axis has priority when both axes exceed
-         * the threshold.
+         * X axis has priority over Y axis.
          */
         if (x_ums2 > TILT_THRESHOLD_UMS2) {
-
-            gpio_pin_set_dt(&led, 1);
-            LOG_INF("TILT: RIGHT");
-
+            show_direction(2);      /* RIGHT */
         } else if (x_ums2 < -TILT_THRESHOLD_UMS2) {
-
-            gpio_pin_set_dt(&led, 1);
-            LOG_INF("TILT: LEFT");
-
+            show_direction(1);      /* LEFT */
         } else if (y_ums2 > TILT_THRESHOLD_UMS2) {
-
-            gpio_pin_set_dt(&led, 1);
-            LOG_INF("TILT: FORWARD");
-
+            show_direction(3);      /* FORWARD */
         } else if (y_ums2 < -TILT_THRESHOLD_UMS2) {
-
-            gpio_pin_set_dt(&led, 1);
-            LOG_INF("TILT: BACKWARD");
-
+            show_direction(4);      /* BACKWARD */
         } else {
-
-            gpio_pin_set_dt(&led, 0);
-            LOG_INF("LEVEL");
+            show_direction(0);      /* LEVEL */
         }
-
-        print_sensor_value("X", &x);
-        print_sensor_value("Y", &y);
-        print_sensor_value("Z", &z);
 
         k_sleep(K_MSEC(SAMPLE_INTERVAL_MS));
     }
